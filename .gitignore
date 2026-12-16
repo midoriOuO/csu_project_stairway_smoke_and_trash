@@ -1,0 +1,20 @@
+影片檔（太大，不上傳）
+videos/
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+模型檔（程式會自動下載）
+*.pt
+
+輸出結果
+result*.mp4
+runs/
+evidence_*.jpg
+data/keypoints.csv
+
+Python 雜項
+__pycache__/
+.venv/
+*.pyc
