@@ -2,27 +2,24 @@
 import cv2
 import math
 import sys
-import time
+import csv
 import datetime
 from pathlib import Path
 from ultralytics import YOLO
 
 # ==========================
-# 可調參數（以實測 14 FPS 設計）
+# 可調參數
 # ==========================
-ENTER_T = 1.5  # 進入「靠近」的門檻
-EXIT_T = 2.0  # 離開「靠近」的門檻（遲滯區間）
-PUFF_MIN_FRAMES = 7  # 一次吸菸動作最短幀數（約 0.5 秒）
-PUFF_MAX_FRAMES = 70  # 一次吸菸動作最長幀數（約 5 秒，超過=摀嘴）
-GAP_MIN_FRAMES = 7  # 手離開多少幀才算「真的放下」（約 0.5 秒）
-PUFF_WINDOW = 45  # 觀察時間窗（秒）
-PUFF_COUNT = 2  # 時間窗內幾次 puff → 判定抽菸
-COOLDOWN_SEC = 30  # 存證冷卻秒數
+CLOSE_T = 0.9  # d 低於此值 = 手碰到嘴（dip 開始）
+RELEASE_T = 1.4  # d 高於此值 = 手拿開
+RELEASE_FRAMES = 3  # 連續高於 RELEASE_T 幾幀才算真的拿開
+MIN_DIP_FRAMES = 2  # dip 至少持續幾幀（濾雜訊）
+PUFF_COUNT = 3  # 窗口內幾次碰嘴 → 判定抽菸
+WINDOW_SEC = 45  # 觀察窗口（秒，用幀數換算）
+COOLDOWN_SEC = 30  # 存證冷卻
+JUMP_RESET = 1.5  # ID 跳變重置
 
-if len(sys.argv) > 1:
-    source = sys.argv[1]
-else:
-    source = "0"
+source = sys.argv[1] if len(sys.argv) > 1 else "0"
 
 IS_CAMERA = source.isdigit()
 
@@ -33,37 +30,30 @@ model = YOLO("yolo11n-pose.pt")
 cap = cv2.VideoCapture(source)
 
 if not cap.isOpened():
-    print("ERROR: cannot open source:", source)
+    print("ERROR: cannot open:", source)
     sys.exit()
 
-w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 fps = cap.get(cv2.CAP_PROP_FPS)
 
-if fps <= 0:
-    fps = 30
+if fps <= 0 or IS_CAMERA:
+    fps = 14.0  # 攝影機模式用實測 FPS
 
-out = None
-out_name = None
+WINDOW_FRAMES = int(WINDOW_SEC * fps)
+COOLDOWN_FRAMES = int(COOLDOWN_SEC * fps)
 
-if not IS_CAMERA:
-    out_name = "result_" + Path(str(source)).stem + ".mp4"
+log = open("debug_log.csv", "w", newline="", encoding="utf-8")
+logw = csv.writer(log)
 
-    out = cv2.VideoWriter(
-        out_name,
-        cv2.VideoWriter_fourcc(*"mp4v"),
-        fps,
-        (w, h)
-    )
+logw.writerow(["frame", "pid", "d", "state", "n_puffs"])
 
-state = {}  # 每個 ID 的狀態："far" 或 "near"
-near_frames = {}  # 本次靠近已持續幾幀
-far_frames = {}  # 連續離開幾幀
-puff_times = {}  # puff 時間紀錄
-last_evidence = {}  # 上次存證時間
+dip_state = {}  # "idle" / "dipping" / "releasing"
+dip_len = {}
+release_len = {}
+puff_frames = {}  # 每個 ID 的 puff 發生幀
+last_evidence = {}
+last_center = {}
 
-frame_count = 0
-t0 = time.time()
+frame_idx = 0
 
 while cap.isOpened():
     ret, frame = cap.read()
@@ -86,6 +76,17 @@ while cap.isOpened():
             r_wrist = person[10]
             l_sh = person[5]
             r_sh = person[6]
+
+            x1, y1, x2, y2 = [int(v) for v in box]
+            cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+            bw = max(x2 - x1, 1)
+
+            if pid in last_center:
+                if math.dist((cx, cy), last_center[pid]) > bw * JUMP_RESET:
+                    puff_frames[pid] = []
+                    dip_state[pid] = "idle"
+
+            last_center[pid] = (cx, cy)
 
             shoulder_w = math.dist(
                 (float(l_sh[0]), float(l_sh[1])),
@@ -112,60 +113,59 @@ while cap.isOpened():
 
             d = min(d_l, d_r)
 
-            now = time.time()
-
             # ==========================
-            # 遲滯判斷：靠近 / 離開 / 維持
+            # dip 狀態機
             # ==========================
-            prev = state.get(pid, "far")
+            st = dip_state.get(pid, "idle")
 
-            if d < ENTER_T:
-                is_near = True
-            elif d > EXIT_T:
-                is_near = False
-            else:
-                is_near = (prev == "near")  # 模糊地帶維持原狀態
+            if st == "idle":
+                if d < CLOSE_T:
+                    dip_state[pid] = "dipping"
+                    dip_len[pid] = 1
 
-            # ==========================
-            # 狀態機：計數 puff
-            # ==========================
-            if prev == "far":
-                if is_near:
-                    state[pid] = "near"
-                    near_frames[pid] = 1
-                    far_frames[pid] = 0
+            elif st == "dipping":
+                if d < CLOSE_T:
+                    dip_len[pid] = dip_len.get(pid, 0) + 1
 
-            else:  # prev == "near"
-                if is_near:
-                    near_frames[pid] = near_frames.get(pid, 0) + 1
-                    far_frames[pid] = 0
+                elif d > RELEASE_T:
+                    dip_state[pid] = "releasing"
+                    release_len[pid] = 1
 
-                else:
-                    far_frames[pid] = far_frames.get(pid, 0) + 1
+                # 0.9~1.4 之間：維持 dipping（遲滯）
 
-                    if far_frames[pid] >= GAP_MIN_FRAMES:
-                        # 手真的放下了 → 檢查這次靠近的長度
-                        nf = near_frames.get(pid, 0)
+            elif st == "releasing":
+                if d > RELEASE_T:
+                    release_len[pid] = release_len.get(pid, 0) + 1
 
-                        if PUFF_MIN_FRAMES <= nf <= PUFF_MAX_FRAMES:
-                            puff_times.setdefault(pid, []).append(now)
+                    if release_len[pid] >= RELEASE_FRAMES:
+                        # dip 完成！
+                        if dip_len.get(pid, 0) >= MIN_DIP_FRAMES:
+                            puff_frames.setdefault(pid, []).append(frame_idx)
 
-                        state[pid] = "far"
-                        near_frames[pid] = 0
+                        dip_state[pid] = "idle"
+                        dip_len[pid] = 0
 
-            # 移除時間窗外的舊 puff
-            if pid in puff_times:
-                puff_times[pid] = [
-                    t for t in puff_times[pid]
-                    if now - t < PUFF_WINDOW
+                elif d < CLOSE_T:
+                    dip_state[pid] = "dipping"  # 又碰回去，同一次 dip
+                    dip_len[pid] = dip_len.get(pid, 0) + 1
+
+            # 移除窗口外的 puff（幀數計時）
+            if pid in puff_frames:
+                puff_frames[pid] = [
+                    f for f in puff_frames[pid]
+                    if frame_idx - f < WINDOW_FRAMES
                 ]
 
-            n_puffs = len(puff_times.get(pid, []))
-            x1, y1, x2, y2 = [int(v) for v in box]
+            n_puffs = len(puff_frames.get(pid, []))
 
-            # ==========================
-            # 判定與顯示
-            # ==========================
+            logw.writerow([
+                frame_idx,
+                pid,
+                round(d, 2),
+                dip_state.get(pid, "idle"),
+                n_puffs
+            ])
+
             if n_puffs >= PUFF_COUNT:
                 cv2.rectangle(
                     annotated,
@@ -177,7 +177,7 @@ while cap.isOpened():
 
                 cv2.putText(
                     annotated,
-                    "SMOKING DETECTED!",
+                    "id%d SMOKING!" % pid,
                     (x1, y1 - 10),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.9,
@@ -185,7 +185,7 @@ while cap.isOpened():
                     2
                 )
 
-                if now - last_evidence.get(pid, 0) > COOLDOWN_SEC:
+                if frame_idx - last_evidence.get(pid, -99999) > COOLDOWN_FRAMES:
                     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
                     cv2.imwrite(
@@ -193,20 +193,15 @@ while cap.isOpened():
                         annotated
                     )
 
-                    last_evidence[pid] = now
+                    last_evidence[pid] = frame_idx
 
-                    print(
-                        "ALERT! Evidence saved:", ts,
-                        "person id:", pid
-                    )
+                    print("ALERT! Evidence saved:", ts, "id:", pid)
 
             else:
-                nf = near_frames.get(pid, 0)
-
                 cv2.putText(
                     annotated,
-                    "d=%.2f near=%d puffs=%d/%d"
-                    % (d, nf, n_puffs, PUFF_COUNT),
+                    "id%d d=%.2f puffs=%d/%d"
+                    % (pid, d, n_puffs, PUFF_COUNT),
                     (x1, y1 - 10),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.6,
@@ -214,27 +209,15 @@ while cap.isOpened():
                     2
                 )
 
-    if out is not None:
-        out.write(annotated)
-
     cv2.imshow("Smoking Detection - press Q to quit", annotated)
 
     if cv2.waitKey(1) & 0xFF == ord("q"):
         break
 
-    frame_count += 1
-
-    if frame_count % 30 == 0:
-        print("FPS: %.1f" % (frame_count / (time.time() - t0)))
+    frame_idx += 1
 
 cap.release()
-
-if out is not None:
-    out.release()
-
 cv2.destroyAllWindows()
+log.close()
 
-if out_name is not None:
-    print("Done! Output saved to", out_name)
-else:
-    print("Done! (camera mode)")
+print("Done!")
