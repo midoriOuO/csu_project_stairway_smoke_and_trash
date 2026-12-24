@@ -4,8 +4,11 @@ import math
 import sys
 import csv
 import datetime
+import threading
+from line_notify import send_line_message
 from pathlib import Path
 from ultralytics import YOLO
+
 
 # ==========================
 # 可調參數
@@ -194,8 +197,26 @@ while cap.isOpened():
                     )
 
                     last_evidence[pid] = frame_idx
-
                     print("ALERT! Evidence saved:", ts, "id:", pid)
+
+                    # ===== 發送 LINE 通知給教官 =====
+                    msg = (
+                        "【抽菸警報】\n"
+                        "地點：樓梯間\n"
+                        "時間：%s\n"
+                        "人員編號：ID %d\n"
+                        "已自動存證，請前往查看。"
+                        % (
+                            datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            pid
+                        )
+                    )
+
+                    threading.Thread(
+                        target=send_line_message,
+                        args=(msg,),
+                        daemon=True
+                    ).start()
 
             else:
                 cv2.putText(

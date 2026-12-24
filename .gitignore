@@ -18,3 +18,4 @@ Python 雜項
 __pycache__/
 .venv/
 *.pyc
+line_config.py
