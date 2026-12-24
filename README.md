@@ -10,6 +10,7 @@
 pip install -r requirements.txt
 
 3. 影片檔請放入 videos/smoking 與 videos/normal 資料夾（不含在本倉庫中）
+4. 需自行建立 line_config.py 並填入 CHANNEL_ACCESS_TOKEN
 
 使用方式
 
